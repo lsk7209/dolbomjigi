@@ -1,4 +1,5 @@
 import { presentRobot } from '@/lib/product-evidence'
+import { getSocialWorkerGuideCorrection } from '@/lib/social-worker-guide-correction'
 import EditorialRevision from '@/components/common/EditorialRevision'
 import { isPublicAt, publicAtOrBefore } from '@/lib/publication'
 export const dynamic = 'force-dynamic'
@@ -115,9 +116,9 @@ export async function generateMetadata({
 
   const personaLabel = PERSONA_LABEL[guide.persona_group] ?? guide.persona_group
   const title = `${guide.title_ko} | ${personaLabel} 돌봄로봇 선택 가이드`
-  const description = guide.scenario
+  const description = getSocialWorkerGuideCorrection(slug)?.description ?? (guide.scenario
     ? `${guide.scenario} — ${personaLabel}를 위한 돌봄 로봇 선택 가이드.`
-    : `${personaLabel}를 위한 돌봄 로봇 선택 및 지원사업 활용 완전 가이드.`
+    : `${personaLabel}를 위한 돌봄 로봇 선택 및 지원사업 활용 완전 가이드.`)
 
   return {
     title,
@@ -148,6 +149,9 @@ export default async function GuideDetailPage({
   if (!guide || !isPublicAt(guide.published_at, new Date(), guide, 'guides')) notFound()
 
   if (['mom-living-alone','welfare-center-coordinator'].includes(slug)) return <main className="max-w-3xl mx-auto px-4 py-10 flex flex-col gap-6"><h1 className="text-2xl font-bold">{guide.title_ko}</h1><EditorialRevision path={`/guide/${slug}`}/><AuthorBlock author={{name:'돌봄지기 편집팀',role:'편집',slug:'editor-team'}}/><Link href="/robot">제품별 확인 자료</Link><Link href="/support">지원사업 확인</Link></main>
+
+  const correction = getSocialWorkerGuideCorrection(slug)
+  const displayedBody = correction?.body ?? guide.body_md
 
   // 작성자·감수자 조회
   let authorData: Author | undefined
@@ -232,7 +236,7 @@ export default async function GuideDetailPage({
 
   const articleJsonLd = buildArticleJsonLd({
     title: guide.title_ko,
-    description: guide.scenario ?? `${personaLabel} 대상 돌봄 로봇 선택 가이드`,
+    description: correction?.description ?? guide.scenario ?? `${personaLabel} 대상 돌봄 로봇 선택 가이드`,
     datePublished: publishedAt,
     authorName: authorData?.name ?? '돌봄지기 편집팀',
     url: `${SITE_URL}/guide/${guide.slug}/`,
@@ -293,13 +297,13 @@ export default async function GuideDetailPage({
 
         {/* 2. 핵심 답변 */}
         <AnswerBlock>
-          {markdownExcerpt(guide.body_md)}
+          {markdownExcerpt(displayedBody)}
         </AnswerBlock>
 
         {/* 2-1. 가이드 전체 본문 */}
         <article
           className="prose-custom"
-          dangerouslySetInnerHTML={{ __html: markdownToHtml(guide.body_md) }}
+          dangerouslySetInnerHTML={{ __html: markdownToHtml(displayedBody) }}
         />
 
         {/* 3. 필요 기능 분석 */}
