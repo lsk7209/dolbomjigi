@@ -76,7 +76,7 @@ def main():
             raise RuntimeError('image_environment_secret')
         deploy.scan_sqlite_image(image, markers)
         try:
-            deploy.canary(staged, image, snapshot)
+            deploy.canary(staged, image, snapshot, expected_slug='ci-robot')
         finally:
             deploy.remove_canary(image)
         print('Synthetic SQLite image and isolated canary passed')

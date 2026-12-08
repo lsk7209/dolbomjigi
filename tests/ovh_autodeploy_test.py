@@ -227,8 +227,11 @@ class SQLiteCanaryTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('node'), 'Node required for the canary probe')
     def test_loopback_probe_executes_all_expected_routes(self):
+        requested = []
+
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                requested.append(self.path)
                 self.send_response(401 if self.path == '/api/cron/index-published' else 200)
                 self.end_headers()
                 self.wfile.write(b'fixture-robot')
@@ -240,46 +243,67 @@ class SQLiteCanaryTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                def execute_probe(args, *, data, timeout):
-                    self.assertEqual(args[:4], ['docker', 'exec', '-i', DEPLOY.CANARY])
-                    script = args[-1].replace('http://127.0.0.1:3000',
-                        f'http://127.0.0.1:{server.server_port}')
-                    result = subprocess.run(['node', '-e', script], input=data,
+                def execute_probe(args, *, timeout):
+                    self.assertEqual(args[:3], ['docker', 'exec', DEPLOY.CANARY])
+                    script = args[-2].replace('/data/app.sqlite', str(snapshot)).replace(
+                        'http://127.0.0.1:3000', f'http://127.0.0.1:{server.server_port}')
+                    result = subprocess.run(['node', '--experimental-sqlite', '-e', script, args[-1]],
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                             check=True, timeout=timeout)
                     return result.stdout
-                with patch.object(DEPLOY, 'command', side_effect=execute_probe):
-                    checks = DEPLOY.smoke_in_canary('fixture-robot')
+                with tempfile.TemporaryDirectory() as directory:
+                    snapshot = pathlib.Path(directory) / 'app.sqlite'
+                    with sqlite3.connect(snapshot) as database:
+                        database.execute('CREATE TABLE robots (slug TEXT NOT NULL)')
+                        database.execute('INSERT INTO robots VALUES (?)', ('fixture-robot',))
+                    with patch.object(DEPLOY, 'command', side_effect=execute_probe):
+                        checks = DEPLOY.smoke_in_canary()
                 self.assertEqual(len(checks), 7)
-                self.assertEqual(checks[3], {'path': '/api/cron/index-published', 'status': 401})
+                self.assertEqual(checks[3], {'route': 3, 'status': 401})
+                self.assertEqual(requested, ['/', '/authors', '/robot/fixture-robot',
+                    '/api/cron/index-published', '/sitemap.xml', '/api/feed', '/feed.xml'])
             finally:
                 server.shutdown()
                 thread.join()
 
     @unittest.skipUnless(shutil.which('node'), 'Node required for the canary probe')
     def test_loopback_probe_rejects_oversized_response(self):
-        def execute_probe(args, *, data, timeout):
+        def execute_probe(args, *, timeout):
             fake_fetch = ("global.fetch=async()=>({status:200,body:(async function*(){"
                           "yield new Uint8Array(8*1024*1024+1)})()});")
-            result = subprocess.run(['node', '-e', fake_fetch + args[-1]], input=data,
+            script = (fake_fetch + args[-2]).replace('/data/app.sqlite', snapshot.as_posix())
+            result = subprocess.run(['node', '--experimental-sqlite', '-e', script, args[-1]],
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
             self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b'FAIL:0:oversized')
             return result.stdout
-        with patch.object(DEPLOY, 'command', side_effect=execute_probe):
-            with self.assertRaisesRegex(DEPLOY.DeploymentError, 'http_route_0_oversized'):
-                DEPLOY.smoke_in_canary('fixture-robot')
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = pathlib.Path(directory) / 'app.sqlite'
+            with sqlite3.connect(snapshot) as database:
+                database.execute('CREATE TABLE robots (slug TEXT NOT NULL)')
+                database.execute('INSERT INTO robots VALUES (?)', ('fixture-robot',))
+            with patch.object(DEPLOY, 'command', side_effect=execute_probe):
+                with self.assertRaisesRegex(DEPLOY.DeploymentError, 'http_route_0_oversized'):
+                    DEPLOY.smoke_in_canary()
 
     @unittest.skipUnless(shutil.which('node'), 'Node required for the canary probe')
     def test_loopback_probe_identifies_failed_status_without_response_content(self):
-        def execute_probe(args, *, data, timeout):
+        def execute_probe(args, *, timeout):
             fake_fetch = 'global.fetch=async()=>({status:503});'
-            result = subprocess.run(['node', '-e', fake_fetch + args[-1]], input=data,
+            script = (fake_fetch + args[-2]).replace('/data/app.sqlite', snapshot.as_posix())
+            result = subprocess.run(['node', '--experimental-sqlite', '-e', script, args[-1]],
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     check=True, timeout=timeout)
+            self.assertEqual(result.stdout, b'FAIL:0:status')
             return result.stdout
-        with patch.object(DEPLOY, 'command', side_effect=execute_probe):
-            with self.assertRaisesRegex(DEPLOY.DeploymentError, 'http_route_0_status'):
-                DEPLOY.smoke_in_canary('fixture-robot')
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = pathlib.Path(directory) / 'app.sqlite'
+            with sqlite3.connect(snapshot) as database:
+                database.execute('CREATE TABLE robots (slug TEXT NOT NULL)')
+                database.execute('INSERT INTO robots VALUES (?)', ('fixture-robot',))
+            with patch.object(DEPLOY, 'command', side_effect=execute_probe):
+                with self.assertRaisesRegex(DEPLOY.DeploymentError, 'http_route_0_status'):
+                    DEPLOY.smoke_in_canary()
 
     def test_sqlite_canary_uses_no_network_or_host_port(self):
         snapshot = pathlib.Path('/synthetic/app.sqlite')
@@ -289,7 +313,6 @@ class SQLiteCanaryTests(unittest.TestCase):
               patch.object(DEPLOY, 'inspect', return_value={'HostConfig': {'NetworkMode': 'none'},
                   'Mounts': [{'Type': 'bind', 'Source': str(snapshot), 'Destination': '/data/app.sqlite', 'RW': False}]}),
               patch.object(DEPLOY, 'wait_healthy'),
-              patch.object(DEPLOY, 'sqlite_sample_slug', return_value='fixture-robot'),
               patch.object(DEPLOY, 'smoke_in_canary', return_value=checks) as smoke,
               patch.object(DEPLOY, 'write_json')):
             result = DEPLOY.canary(pathlib.Path('/release'), 'sha256:synthetic', snapshot)
@@ -297,18 +320,48 @@ class SQLiteCanaryTests(unittest.TestCase):
         self.assertEqual(args[args.index('--network') + 1], 'none')
         self.assertNotIn('-p', args)
         self.assertIn('type=bind,source=/synthetic/app.sqlite,target=/data/app.sqlite,readonly', args)
-        smoke.assert_called_once_with('fixture-robot')
-        self.assertEqual(result, 'fixture-robot')
+        smoke.assert_called_once_with(None)
+        self.assertIsNone(result)
 
-    def test_sample_slug_comes_from_snapshot(self):
+    @unittest.skipUnless(shutil.which('node'), 'Node required for the canary probe')
+    def test_canary_probe_keeps_database_values_inside_container(self):
         with tempfile.TemporaryDirectory() as directory:
             snapshot = pathlib.Path(directory) / 'app.sqlite'
             with sqlite3.connect(snapshot) as database:
                 database.execute('CREATE TABLE robots (slug TEXT NOT NULL)')
-                database.execute('INSERT INTO robots VALUES (?)', ('fixture-robot',))
-            self.assertEqual(DEPLOY.sqlite_sample_slug(snapshot), 'fixture-robot')
+                database.execute('INSERT INTO robots VALUES (?)', ('ci-robot',))
+            original = snapshot.read_bytes()
+            captured = []
 
-    def test_sample_slug_rejects_empty_or_unsafe_database(self):
+            def execute_probe(args, *, timeout):
+                captured.append(args)
+                self.assertEqual(args[:3], ['docker', 'exec', DEPLOY.CANARY])
+                self.assertNotIn('-i', args)
+                self.assertNotIn(str(snapshot), repr(args))
+                self.assertNotIn('ci-robot', args[-2])
+                fake_fetch = ("global.fetch=async url=>({status:url.endsWith('index-published')?401:200,"
+                              "body:(async function*(){yield Buffer.from('ci-robot')})()});")
+                script = (fake_fetch + args[-2]).replace('/data/app.sqlite', snapshot.as_posix())
+                result = subprocess.run(['node', '--experimental-sqlite', '-e', script, args[-1]],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        check=True, timeout=timeout)
+                self.assertIn(result.stdout, (b'PASS', b'FAIL:db'))
+                self.assertNotIn(b'ci-robot', result.stdout + result.stderr)
+                self.assertNotIn(b'/robot/', result.stdout + result.stderr)
+                self.assertNotIn(str(snapshot).encode(), result.stdout + result.stderr)
+                return result.stdout
+
+            with patch.object(DEPLOY, 'command', side_effect=execute_probe):
+                self.assertEqual(len(DEPLOY.smoke_in_canary('ci-robot')), 7)
+                self.assertEqual(snapshot.read_bytes(), original)
+                with sqlite3.connect(snapshot) as database:
+                    database.execute("UPDATE robots SET slug='fixture-robot'")
+                with self.assertRaisesRegex(DEPLOY.DeploymentError, 'canary_database_failed'):
+                    DEPLOY.smoke_in_canary('ci-robot')
+            self.assertEqual([args[-1] for args in captured], ['ci-robot', 'ci-robot'])
+
+    @unittest.skipUnless(shutil.which('node'), 'Node required for the canary probe')
+    def test_canary_probe_fails_closed_on_missing_or_unsafe_slug(self):
         for slug in (None, '../unsafe'):
             with self.subTest(slug=slug), tempfile.TemporaryDirectory() as directory:
                 snapshot = pathlib.Path(directory) / 'app.sqlite'
@@ -316,8 +369,57 @@ class SQLiteCanaryTests(unittest.TestCase):
                     database.execute('CREATE TABLE robots (slug TEXT NOT NULL)')
                     if slug is not None:
                         database.execute('INSERT INTO robots VALUES (?)', (slug,))
-                with self.assertRaises(DEPLOY.DeploymentError):
-                    DEPLOY.sqlite_sample_slug(snapshot)
+
+                def execute_probe(args, *, timeout):
+                    script = args[-2].replace('/data/app.sqlite', snapshot.as_posix())
+                    result = subprocess.run(['node', '--experimental-sqlite', '-e', script, args[-1]],
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            check=True, timeout=timeout)
+                    self.assertEqual(result.stdout, b'FAIL:db')
+                    self.assertNotIn(b'unsafe', result.stdout + result.stderr)
+                    self.assertNotIn(str(snapshot).encode(), result.stdout + result.stderr)
+                    return result.stdout
+
+                with patch.object(DEPLOY, 'command', side_effect=execute_probe):
+                    with self.assertRaisesRegex(DEPLOY.DeploymentError, 'canary_database_failed'):
+                        DEPLOY.smoke_in_canary()
+
+    def test_canary_probe_rejects_unrecognized_child_output(self):
+        for output in (b'FAIL:7:status', b'FAIL:0:secrets', b'FAIL:0:status\nsecret', b'robot-secret'):
+            with self.subTest(output=output), patch.object(DEPLOY, 'command', return_value=output):
+                with self.assertRaisesRegex(DEPLOY.DeploymentError, '^canary_health_failed$'):
+                    DEPLOY.smoke_in_canary()
+
+    @unittest.skipUnless(shutil.which('node'), 'Node required for the canary probe')
+    def test_canary_probe_reports_only_whitelisted_route_failures(self):
+        cases = (
+            ("global.fetch=async url=>({status:url.endsWith('index-published')?401:200,"
+             "body:(async function*(){yield Buffer.from('wrong-body')})()});", 'FAIL:2:body'),
+            ("global.fetch=async()=>{throw Error('private request details')};", 'FAIL:0:request'),
+            ("global.fetch=async()=>{throw new DOMException('private timeout details','TimeoutError')};",
+             'FAIL:0:timeout'),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = pathlib.Path(directory) / 'app.sqlite'
+            with sqlite3.connect(snapshot) as database:
+                database.execute('CREATE TABLE robots (slug TEXT NOT NULL)')
+                database.execute('INSERT INTO robots VALUES (?)', ('fixture-robot',))
+            for fake_fetch, code in cases:
+                with self.subTest(code=code):
+                    def execute_probe(args, *, timeout):
+                        script = (fake_fetch + args[-2]).replace('/data/app.sqlite', snapshot.as_posix())
+                        result = subprocess.run(['node', '--experimental-sqlite', '-e', script, args[-1]],
+                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                                check=True, timeout=timeout)
+                        self.assertEqual(result.stdout, code.encode())
+                        self.assertNotIn(b'private', result.stdout + result.stderr)
+                        self.assertNotIn(b'fixture-robot', result.stdout + result.stderr)
+                        return result.stdout
+
+                    with patch.object(DEPLOY, 'command', side_effect=execute_probe):
+                        with self.assertRaisesRegex(DEPLOY.DeploymentError,
+                                                    '^http_route_' + code[5:].replace(':', '_') + '$'):
+                            DEPLOY.smoke_in_canary()
 
     def test_canary_stages_without_live_build_credentials(self):
         with (patch.object(DEPLOY, 'locks', return_value=contextlib.nullcontext()),

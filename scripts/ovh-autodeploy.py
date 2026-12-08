@@ -19,7 +19,6 @@ import secrets
 import shutil
 import signal
 import socket
-import sqlite3
 import stat
 import subprocess
 import tarfile
@@ -454,31 +453,44 @@ def smoke(port, sample_slug, public=False):
     return checks
 
 
-def smoke_in_canary(sample_slug):
-    """Probe the SQLite canary from its own network namespace, without a host port."""
-    paths = [('/', 200), ('/authors', 200), ('/robot/' + sample_slug, 200),
-             ('/api/cron/index-published', 401), ('/sitemap.xml', 200),
-             ('/api/feed', 200), ('/feed.xml', 200)]
-    script = r'''const fs=require('node:fs');
-const {slug,paths}=JSON.parse(fs.readFileSync(0,'utf8'));
-(async()=>{const results=[];for(let i=0;i<paths.length;i++){
+def smoke_in_canary(expected_slug=None):
+    """Keep SQLite values and HTTP bodies inside the isolated canary."""
+    require(expected_slug in (None, 'ci-robot'), 'invalid_canary_expectation')
+    script = r'''const {DatabaseSync}=require('node:sqlite');
+const expected=process.argv[1];
+(async()=>{let db;try{
+  db=new DatabaseSync('/data/app.sqlite',{readOnly:true});
+  db.exec('PRAGMA query_only=ON');
+  const row=db.prepare('SELECT slug FROM robots ORDER BY slug LIMIT 1').get();
+  const slug=row?.slug;
+  if(typeof slug!=='string'||!/^[a-z0-9-]+$/.test(slug)||
+     (expected!=='any'&&slug!==expected))throw Error('invalid_slug');
+  db.close();db=null;
+  const paths=[['/',200],['/authors',200],['/robot/'+slug,200],
+    ['/api/cron/index-published',401],['/sitemap.xml',200],
+    ['/api/feed',200],['/feed.xml',200]];
+  for(let i=0;i<paths.length;i++){
   const [path,status]=paths[i];try{
     const r=await fetch('http://127.0.0.1:3000'+path,{headers:{Host:'dolbomjigi.ehon365.kr','User-Agent':'dolbomjigi-deploy-health'},signal:AbortSignal.timeout(25000)});
-    if(r.status!==status){process.stdout.write(JSON.stringify({failed:i,reason:'status'}));return;}
+    if(r.status!==status)throw Error('status');
     const chunks=[];let size=0;if(r.body)for await(const chunk of r.body){size+=chunk.length;if(size>8*1024*1024)throw Error('oversized');chunks.push(chunk);}
-    const body=Buffer.concat(chunks).toString('utf8');if(path==='/robot/'+slug&&!body.includes(slug)){process.stdout.write(JSON.stringify({failed:i,reason:'body'}));return;}
-    results.push({path,status:r.status});
-  }catch(e){const reason=e.message==='oversized'?'oversized':e.name==='TimeoutError'?'timeout':'request';process.stdout.write(JSON.stringify({failed:i,reason}));return;}}
-  process.stdout.write(JSON.stringify(results));
-})().catch(()=>{process.stdout.write('{}')});'''
-    checks = json.loads(command(['docker', 'exec', '-i', CANARY, 'node', '-e', script],
-                                data=json.dumps({'slug': sample_slug, 'paths': paths}).encode(), timeout=240))
-    if (isinstance(checks, dict) and set(checks) == {'failed', 'reason'} and
-            type(checks['failed']) is int and 0 <= checks['failed'] < len(paths) and
-            checks['reason'] in ('status', 'body', 'oversized', 'timeout', 'request')):
-        raise DeploymentError('http_route_' + str(checks['failed']) + '_' + checks['reason'])
-    require(checks == [{'path': path, 'status': status} for path, status in paths], 'http_health_failed')
-    return checks
+    const body=Buffer.concat(chunks).toString('utf8');if(i===2&&!body.includes(slug))throw Error('body');
+  }catch(e){const reason=e?.message==='status'?'status':
+    e?.message==='body'?'body':e?.message==='oversized'?'oversized':
+    e?.name==='TimeoutError'?'timeout':'request';
+    return process.stdout.write('FAIL:'+i+':'+reason);}}
+  process.stdout.write('PASS');
+}catch{process.stdout.write('FAIL:db');}finally{if(db)try{db.close();}catch{}}})();'''
+    result = command(['docker', 'exec', CANARY, 'node', '--experimental-sqlite',
+                      '-e', script, expected_slug or 'any'], timeout=240)
+    if result == b'FAIL:db':
+        raise DeploymentError('canary_database_failed')
+    failure = re.fullmatch(rb'FAIL:([0-6]):(status|body|oversized|timeout|request)', result)
+    if failure:
+        raise DeploymentError('http_route_' + failure[1].decode() + '_' + failure[2].decode())
+    require(result == b'PASS', 'canary_health_failed')
+    return [{'route': index, 'status': status} for index, status in
+            enumerate((200, 200, 200, 401, 200, 200, 200))]
 
 
 def wait_healthy(name, image):
@@ -678,16 +690,7 @@ def sqlite_scratch():
         recover_sqlite_scratch()
 
 
-def sqlite_sample_slug(snapshot):
-    require(snapshot.is_file() and not snapshot.is_symlink(), 'snapshot_missing')
-    with contextlib.closing(sqlite3.connect(snapshot.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)) as database:
-        row = database.execute('SELECT slug FROM robots ORDER BY slug LIMIT 1').fetchone()
-    require(row is not None and isinstance(row[0], str) and re.fullmatch(r'[a-z0-9-]+', row[0]),
-            'invalid_health_slug')
-    return row[0]
-
-
-def canary(root, image, snapshot=None):
+def canary(root, image, snapshot=None, *, expected_slug=None):
     require(inspect_optional(CANARY) is None, 'canary_already_exists')
     values = (dict(TURSO_DATABASE_URL='file:/data/app.sqlite', TURSO_AUTH_TOKEN='local-file-unused',
                    CRON_SECRET=secrets.token_urlsafe(32)) if snapshot else
@@ -712,10 +715,13 @@ def canary(root, image, snapshot=None):
                 and mounts[0]['Source'] == str(snapshot) and mounts[0]['RW'] is False,
                 'canary_isolation_invalid')
     wait_healthy(CANARY, image)
-    slug = (sqlite_sample_slug(snapshot) if snapshot else
-            json.loads(private(ROOT / 'database-preflight.json'))['sampleRobotSlug'])
-    require(re.fullmatch(r'[a-z0-9-]+', slug), 'invalid_health_slug')
-    checks = smoke_in_canary(slug) if snapshot else smoke(18119, slug)
+    if snapshot:
+        checks = smoke_in_canary(expected_slug)
+        slug = None
+    else:
+        slug = json.loads(private(ROOT / 'database-preflight.json'))['sampleRobotSlug']
+        require(re.fullmatch(r'[a-z0-9-]+', slug), 'invalid_health_slug')
+        checks = smoke(18119, slug)
     write_json(root / 'canary.json', {'result': 'PASS', 'imageId': image, 'checks': checks})
     return slug
 
@@ -876,12 +882,12 @@ def sqlite_canary(revision, receipt):
         command(['python3', '-I', '/usr/local/lib/ovh-operations/build-capacity-guard.py'])
         image = build(root, revision, snapshot)
         try:
-            slug = canary(root, image, snapshot)
+            canary(root, image, snapshot)
             with snapshot.open('rb') as stream:
                 digest = hashlib.file_digest(stream, 'sha256').hexdigest()
             require(digest == result['sha256'],
                     'canary_snapshot_changed')
-            return {'outcome': 'sqlite_canary_pass', 'revision': revision, 'imageId': image, 'sampleSlug': slug}
+            return {'outcome': 'sqlite_canary_pass', 'revision': revision, 'imageId': image}
         finally:
             remove_canary(image)
 
