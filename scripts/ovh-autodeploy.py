@@ -506,9 +506,10 @@ def remove_canary(image):
 def inspect_optional(name):
     probe = subprocess.run(['docker', 'inspect', name], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if probe.returncode:
-        missing = (b'Error: No such object: ' + name.encode(),
-                   b'Error: No such container: ' + name.encode())
-        require(probe.returncode == 1 and not probe.stdout and probe.stderr.strip() in missing,
+        missing = (b'error: no such object: ' + name.encode(),
+                   b'error: no such container: ' + name.encode())
+        require(probe.returncode == 1 and probe.stdout.strip() in (b'', b'[]')
+                and probe.stderr.strip().lower() in missing,
                 'docker_inspect_unverified')
         return None
     items = json.loads(probe.stdout)

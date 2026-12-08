@@ -130,8 +130,10 @@ class SQLiteCanaryTests(unittest.TestCase):
         name = DEPLOY.CANARY
         missing = subprocess.CompletedProcess([], 1, b'', f'Error: No such object: {name}\n'.encode())
         unavailable = subprocess.CompletedProcess([], 1, b'', b'Cannot connect to the Docker daemon')
-        with patch.object(DEPLOY.subprocess, 'run', return_value=missing):
-            self.assertIsNone(DEPLOY.inspect_optional(name))
+        observed = subprocess.CompletedProcess([], 1, b'[]\n', f'error: no such object: {name}\n'.encode())
+        for result in (missing, observed):
+            with self.subTest(stderr=result.stderr), patch.object(DEPLOY.subprocess, 'run', return_value=result):
+                self.assertIsNone(DEPLOY.inspect_optional(name))
         with patch.object(DEPLOY.subprocess, 'run', return_value=unavailable):
             with self.assertRaisesRegex(DEPLOY.DeploymentError, 'docker_inspect_unverified'):
                 DEPLOY.inspect_optional(name)
