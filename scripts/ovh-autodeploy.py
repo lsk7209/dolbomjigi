@@ -37,7 +37,7 @@ NAME = 'dolbomjigi-production-web'
 CANARY = 'dolbomjigi-autodeploy-canary'
 BUILDER = 'dolbomjigi-autodeploy-bounded'
 HOST = 'dolbomjigi.ehon365.kr'
-SQLITE_DOCKERFILE_SHA256 = 'c516409984db16fc77d92f51ea3de166fddf6770cfeb31ee7cba2eb5ac133df5'
+SQLITE_DOCKERFILE_SHA256 = '72db2de29d40805ce131d3ee5bf3cb2da3156d0cd790f693bc3edfcc2d446d25'
 SQLITE_SNAPSHOT_SHA256 = 'fc9b7f2795ef2d5aa898ecb43407b43a9296106a9ef46c71ef5ed457d08d23c3'
 SQLITE_HEALTHCHECK_SHA256 = '644c767b6793f68634a768e3dbc6226c9275d295ba6214ef20f50cc2acb43af0'
 LOCKS = ('ovh-dolbomjigi-build.lock', 'ovh-foundation.lock',
@@ -386,8 +386,7 @@ def build(root, revision, snapshot=None):
     resources()
     before = preserved()
     image = 'ovh-dolbomjigi-production:' + revision + ('-sqlite-canary' if snapshot else '')
-    build_inputs = (['--build-arg', 'DOLBOM_BUILD_MODE=sqlite',
-                     '--build-context', 'dolbom_snapshot=' + str(snapshot.parent)] if snapshot else
+    build_inputs = (['--build-arg', 'DOLBOM_BUILD_MODE=sqlite'] if snapshot else
                     ['--secret', 'id=buildenv,src=' + str(root / 'build.json')])
     try:
         ensure_builder(root)

@@ -384,7 +384,7 @@ class SourceSafetyTests(unittest.TestCase):
                     self.assertFalse((staged / 'build.json').exists())
                     self.assertEqual((staged / 'Dockerfile').read_bytes(), files['scripts/ovh-autodeploy-sqlite.Dockerfile'])
                     self.assertEqual((staged / 'source/healthcheck.cjs').read_bytes(), files['scripts/ovh-autodeploy-healthcheck.cjs'])
-                    self.assertIn(b'RUN --network=none --mount=type=bind,from=dolbom_snapshot',
+                    self.assertIn(b'RUN --network=none --mount=type=bind,from=sqlite-draft',
                                   (staged / 'Dockerfile').read_bytes())
                 else:
                     private.assert_called_once_with(root / 'build.json')
@@ -523,6 +523,26 @@ class BuildFailureTests(unittest.TestCase):
                 DEPLOY.build(pathlib.Path('/unused'), REVISION)
             self.assertIn(['docker', 'buildx', 'stop', DEPLOY.BUILDER], [x.args[0] for x in command.call_args_list])
             preserved.assert_called_once_with({})
+
+    def test_sqlite_build_never_passes_runtime_snapshot_to_buildkit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            snapshot = pathlib.Path('/sensitive-runtime-snapshot/app.sqlite')
+            with (patch.object(DEPLOY, 'resources'),
+                  patch.object(DEPLOY, 'preserved', return_value={}),
+                  patch.object(DEPLOY, 'ensure_builder'),
+                  patch.object(DEPLOY, 'command', return_value=b''),
+                  patch.object(DEPLOY, 'inspect', return_value={'State': {'Running': False, 'OOMKilled': False}}),
+                  patch.object(DEPLOY, 'check_preserved'),
+                  patch.object(DEPLOY.subprocess, 'Popen') as popen):
+                popen.return_value.poll.return_value = 1
+                popen.return_value.returncode = 1
+                with self.assertRaisesRegex(DEPLOY.DeploymentError, 'build_failed'):
+                    DEPLOY.build(root, REVISION, snapshot)
+            args = popen.call_args.args[0]
+            self.assertIn('DOLBOM_BUILD_MODE=sqlite', args)
+            self.assertNotIn('--build-context', args)
+            self.assertFalse(any('sensitive-runtime-snapshot' in arg for arg in args))
 
 
 class OperationsTests(unittest.TestCase):

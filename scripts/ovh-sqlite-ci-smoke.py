@@ -57,7 +57,6 @@ def main():
         tag = 'dolbom-sqlite-ci:' + revision
         subprocess.run(['docker', 'buildx', 'build', '--load', '--progress=plain',
                         '--build-arg', 'DOLBOM_BUILD_MODE=sqlite',
-                        '--build-context', 'dolbom_snapshot=' + str(snapshot_dir),
                         '--build-arg', 'REVISION=' + revision,
                         '-f', str(staged / 'Dockerfile'), '-t', tag, str(staged / 'source')],
                        check=True, timeout=2700)
