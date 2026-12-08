@@ -20,9 +20,9 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import tarfile
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -48,6 +48,7 @@ PRIVATE_FILES = ('compose.yaml', 'runtime.env', 'build.json', 'image.json',
                  'image-security.json', 'private-parity.json', 'database-preflight.json',
                  'dolbomjigi-operations.remote.py', 'cron-ownership.json')
 OPTIONAL_FILES = ('current-release.json', 'health-observation.json')
+SQLITE_SCRATCH = Path('/run/dolbomjigi-sqlite-canary')
 
 
 class Deferred(Exception):
@@ -492,28 +493,40 @@ def wait_healthy(name, image):
 
 
 def remove_canary(image):
-    probe = subprocess.run(['docker', 'inspect', CANARY], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if probe.returncode:
+    item = inspect_optional(CANARY)
+    if item is None:
         return
-    item = json.loads(probe.stdout)[0]
     require(item['Image'] == image and item['Config'].get('Labels', {}).get('ovh.autodeploy') == 'dolbomjigi',
             'canary_not_owned')
     command(['docker', 'stop', '--time', '15', CANARY], timeout=25)
     command(['docker', 'rm', CANARY])
+    require(inspect_optional(CANARY) is None, 'canary_removal_unverified')
+
+
+def inspect_optional(name):
+    probe = subprocess.run(['docker', 'inspect', name], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if probe.returncode:
+        missing = (b'Error: No such object: ' + name.encode(),
+                   b'Error: No such container: ' + name.encode())
+        require(probe.returncode == 1 and not probe.stdout and probe.stderr.strip() in missing,
+                'docker_inspect_unverified')
+        return None
+    items = json.loads(probe.stdout)
+    require(isinstance(items, list) and len(items) == 1, 'docker_inspect_unverified')
+    return items[0]
 
 
 def clean_interrupted_canary():
-    probe = subprocess.run(['docker', 'inspect', CANARY], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if probe.returncode == 0:
-        item = json.loads(probe.stdout)[0]
+    item = inspect_optional(CANARY)
+    if item is not None:
         with locks(LOCKS):
             remove_canary(item['Image'])  # requires exact name and ownership label
 
 
 def clean_interrupted_builder():
     name = 'buildx_buildkit_' + BUILDER + '0'
-    probe = subprocess.run(['docker', 'inspect', name], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if probe.returncode == 0 and json.loads(probe.stdout)[0]['State']['Running']:
+    item = inspect_optional(name)
+    if item is not None and item['State']['Running']:
         with locks(LOCKS):
             item = inspect(name)
             require(item['HostConfig']['Memory'] == 2 * 1024**3
@@ -521,6 +534,147 @@ def clean_interrupted_builder():
                     'builder_recovery_identity_failed')
             command(['docker', 'buildx', 'stop', BUILDER], timeout=60)
             require(not inspect(name)['State']['Running'], 'builder_recovery_failed')
+
+
+def scratch_mounts():
+    """Mountpoints are checked separately: lstat alone accepts bind mounts."""
+    mounts = set()
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        fields = line.split()
+        require('-' in fields, 'scratch_mountinfo_invalid')
+        mounts.add(fields[4].replace('\\040', ' '))
+    return mounts
+
+
+def validate_scratch(root=None):
+    root = root or SQLITE_SCRATCH
+    require(root.is_absolute() and root.parent == Path('/run')
+            and root.name == SQLITE_SCRATCH.name, 'scratch_path_invalid')
+    mount_lines = Path('/proc/self/mountinfo').read_text().splitlines()
+    run_mounts = [line.split(' - ', 1)[1].split() for line in mount_lines
+                  if ' - ' in line and line.split()[4] == '/run']
+    require(len(run_mounts) == 1 and run_mounts[0][0] == 'tmpfs', 'scratch_tmpfs_required')
+    mounts = scratch_mounts()
+    require(str(root) not in mounts, 'scratch_mount_found')
+    parent = root.parent.lstat()
+    require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == 0
+            and not root.parent.is_symlink(), 'scratch_parent_invalid')
+    if not root.exists() and not root.is_symlink():
+        return False
+    info = root.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0
+            and info.st_mode & 0o777 == 0o700
+            and info.st_dev == parent.st_dev, 'scratch_identity_invalid')
+    children = list(root.iterdir())
+    require(info.st_nlink == 2 + sum(child.is_dir() and not child.is_symlink() for child in children),
+            'scratch_identity_invalid')
+    snapshot_files = []
+    for child in children:
+        require(str(child) not in mounts, 'scratch_mount_found')
+        details = child.lstat()
+        if child.name == 'app.sqlite':
+            require(stat.S_ISREG(details.st_mode) and details.st_uid == 0
+                    and details.st_nlink in (1, 2) and details.st_mode & 0o777 in (0o600, 0o444),
+                    'scratch_content_invalid')
+            snapshot_files.append(details)
+        elif re.fullmatch(r'\.release-snapshot-[a-z0-9_]+', child.name):
+            require(stat.S_ISDIR(details.st_mode) and details.st_uid == 0
+                    and details.st_nlink == 2 and details.st_mode & 0o777 == 0o700,
+                    'scratch_content_invalid')
+            contents = list(child.iterdir())
+            require(len(contents) <= 4, 'scratch_content_invalid')
+            for pending in contents:
+                info = pending.lstat()
+                require(pending.name in ('app.sqlite', 'app.sqlite-journal', 'app.sqlite-wal',
+                                         'app.sqlite-shm') and str(pending) not in mounts
+                        and stat.S_ISREG(info.st_mode) and info.st_uid == 0
+                        and info.st_nlink in (1, 2) and info.st_mode & 0o777 in (0o600, 0o444),
+                        'scratch_content_invalid')
+                if pending.name == 'app.sqlite':
+                    snapshot_files.append(info)
+                else:
+                    require(info.st_nlink == 1, 'scratch_content_invalid')
+        else:
+            raise DeploymentError('scratch_content_invalid')
+    linked = [info for info in snapshot_files if info.st_nlink == 2]
+    require(not linked or (len(linked) == 2 and len(snapshot_files) == 2
+            and linked[0].st_dev == linked[1].st_dev and linked[0].st_ino == linked[1].st_ino),
+            'scratch_content_invalid')
+    return True
+
+
+def clear_scratch(root=None):
+    root = root or SQLITE_SCRATCH
+    """Called only with app and host locks, after container/builder recovery."""
+    if not validate_scratch(root):
+        return
+    # Descriptor-relative deletion closes the path-replacement window.
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        require(os.fstat(fd).st_ino == root.lstat().st_ino, 'scratch_identity_changed')
+        for child in root.iterdir():
+            if child.name == 'app.sqlite':
+                os.unlink(child.name, dir_fd=fd)
+            else:
+                nested = os.open(child.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    for pending in child.iterdir():
+                        os.unlink(pending.name, dir_fd=nested)
+                finally:
+                    os.close(nested)
+                os.rmdir(child.name, dir_fd=fd)
+    finally:
+        os.close(fd)
+    root.rmdir()
+
+
+def recover_sqlite_scratch(root=None):
+    root = root or SQLITE_SCRATCH
+    if not validate_scratch(root):
+        return
+    item = inspect_optional(CANARY)
+    if item is not None:
+        mounts = item.get('Mounts', [])
+        require(item['Config'].get('Labels', {}).get('ovh.autodeploy') == 'dolbomjigi'
+                and item['HostConfig']['NetworkMode'] == 'none' and len(mounts) == 1
+                and mounts[0]['Type'] == 'bind' and mounts[0]['Source'] == str(root / 'app.sqlite')
+                and mounts[0]['Destination'] == '/data/app.sqlite' and mounts[0]['RW'] is False,
+                'scratch_canary_identity_invalid')
+        remove_canary(item['Image'])
+        require(inspect_optional(CANARY) is None, 'scratch_canary_active')
+    item = inspect_optional('buildx_buildkit_' + BUILDER + '0')
+    if item is not None:
+        require(item['HostConfig']['Memory'] == 2 * 1024**3
+                and item['HostConfig']['CpuQuota'] == item['HostConfig']['CpuPeriod'] == 100000,
+                'scratch_builder_identity_invalid')
+        if item['State']['Running']:
+            command(['docker', 'buildx', 'stop', BUILDER], timeout=60)
+            require(not inspect('buildx_buildkit_' + BUILDER + '0')['State']['Running'],
+                    'scratch_builder_active')
+    clear_scratch(root)
+
+
+@contextlib.contextmanager
+def sqlite_scratch():
+    require(not validate_scratch(), 'scratch_recovery_required')
+    require(not Path('/proc/swaps').read_text().splitlines()[1:], 'scratch_swap_unsafe')
+    require(shutil.disk_usage('/run').free >= 32 * 1024**2, 'scratch_capacity_low')
+    SQLITE_SCRATCH.mkdir(mode=0o700)
+    require(validate_scratch(), 'scratch_identity_invalid')
+    try:
+        yield SQLITE_SCRATCH
+    except BaseException as operation_error:
+        try:
+            recover_sqlite_scratch()
+        except BaseException as cleanup_error:
+            def safe_reason(error, fallback):
+                reason = str(error) if isinstance(error, DeploymentError) else ''
+                return reason if re.fullmatch(r'[a-z0-9_]+', reason) else fallback
+            raise DeploymentError('operation_' + safe_reason(operation_error, 'failed')
+                                  + '__cleanup_' + safe_reason(cleanup_error, 'failed')) from cleanup_error
+        raise
+    else:
+        recover_sqlite_scratch()
 
 
 def sqlite_sample_slug(snapshot):
@@ -533,8 +687,7 @@ def sqlite_sample_slug(snapshot):
 
 
 def canary(root, image, snapshot=None):
-    require(subprocess.run(['docker', 'inspect', CANARY], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL).returncode != 0, 'canary_already_exists')
+    require(inspect_optional(CANARY) is None, 'canary_already_exists')
     values = (dict(TURSO_DATABASE_URL='file:/data/app.sqlite', TURSO_AUTH_TOKEN='local-file-unused',
                    CRON_SECRET=secrets.token_urlsafe(32)) if snapshot else
               json.loads(private(root / 'build.json')))
@@ -710,12 +863,12 @@ def promote(root, revision, image, slug):
 
 
 def sqlite_canary(revision, receipt):
-    with locks(LOCKS), tempfile.TemporaryDirectory(prefix='dolbomjigi-sqlite-canary-') as tmp:
+    with locks(LOCKS), sqlite_scratch() as tmp:
         resources()
         command(['python3', '-I', '/usr/local/lib/ovh-operations/build-capacity-guard.py'])
         command(['python3', str(ROOT / 'dolbomjigi-db-guard.py')])
         root = stage(revision, receipt, include_build_env=False)
-        snapshot = Path(tmp) / 'app.sqlite'
+        snapshot = tmp / 'app.sqlite'
         result = json.loads(command(['python3', '-I', str(root / 'source/scripts/ovh-autodeploy-sqlite-snapshot.py'),
             '/srv/ovh-data/dolbomjigi-db/app.sqlite', str(snapshot)]))
         resources()
@@ -736,6 +889,9 @@ def execute(check_only=False, sqlite_probe=False):
     require_host()
     os.umask(0o077)
     with locks(('ovh-dolbomjigi-autodeploy.lock',)):
+        if not check_only:
+            with locks(LOCKS):
+                recover_sqlite_scratch()
         marker = AUTO / 'inflight.json'
         if marker.exists():
             if check_only or sqlite_probe:

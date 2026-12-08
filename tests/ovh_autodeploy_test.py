@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -27,7 +28,164 @@ SNAPSHOT_SPEC.loader.exec_module(SNAPSHOT)
 REVISION = 'a' * 40
 
 
+@contextlib.contextmanager
+def fixture_scratch():
+    with tempfile.TemporaryDirectory() as directory:
+        yield pathlib.Path(directory)
+
+
 class SQLiteCanaryTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix' and hasattr(os, 'fork') and os.geteuid() == 0,
+                         'root POSIX tmpfs recovery contract')
+    def test_sigkill_recovers_only_owned_tmpfs_scratch(self):
+        root = pathlib.Path('/run') / f'dolbomjigi-sqlite-canary-test-{os.getpid()}'
+        with patch.object(DEPLOY, 'SQLITE_SCRATCH', root):
+            self.assertFalse(root.exists())
+            pid = os.fork()
+            if pid == 0:
+                root.mkdir(mode=0o700)
+                (root / 'app.sqlite').write_bytes(b'synthetic')
+                (root / 'app.sqlite').chmod(0o444)
+                pending = root / '.release-snapshot-abc123'
+                pending.mkdir(mode=0o700)
+                (pending / 'app.sqlite').write_bytes(b'interrupted')
+                (pending / 'app.sqlite').chmod(0o600)
+                os.kill(os.getpid(), signal.SIGKILL)
+            _, status = os.waitpid(pid, 0)
+            self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+            with patch.object(DEPLOY, 'inspect_optional', return_value=None):
+                DEPLOY.recover_sqlite_scratch()
+            self.assertFalse(root.exists())
+
+    @unittest.skipUnless(os.name == 'posix' and hasattr(os, 'fork') and os.geteuid() == 0,
+                         'root POSIX hardlink recovery contract')
+    def test_sigkill_after_snapshot_hardlink_recovers_exact_pair(self):
+        root = pathlib.Path('/run') / f'dolbomjigi-sqlite-canary-test-{os.getpid()}'
+        with patch.object(DEPLOY, 'SQLITE_SCRATCH', root):
+            pid = os.fork()
+            if pid == 0:
+                root.mkdir(mode=0o700)
+                pending = root / '.release-snapshot-abc123'
+                pending.mkdir(mode=0o700)
+                source = pending / 'app.sqlite'
+                source.write_bytes(b'synthetic')
+                source.chmod(0o444)
+                os.link(source, root / 'app.sqlite')
+                os.kill(os.getpid(), signal.SIGKILL)
+            _, status = os.waitpid(pid, 0)
+            self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+            self.assertEqual((root / 'app.sqlite').stat().st_nlink, 2)
+            with patch.object(DEPLOY, 'inspect_optional', return_value=None):
+                DEPLOY.recover_sqlite_scratch()
+            self.assertFalse(root.exists())
+
+    @unittest.skipUnless(os.name == 'posix' and os.geteuid() == 0, 'root POSIX tmpfs recovery contract')
+    def test_scratch_rejects_links_mounts_and_foreign_content(self):
+        root = pathlib.Path('/run') / f'dolbomjigi-sqlite-canary-test-{os.getpid()}'
+        with tempfile.TemporaryDirectory(dir='/run') as outside, patch.object(DEPLOY, 'SQLITE_SCRATCH', root):
+            target = pathlib.Path(outside) / 'untouched'
+            target.write_bytes(b'outside')
+            root.mkdir(mode=0o700)
+            try:
+                linked = root / 'app.sqlite'
+                os.link(target, linked)
+                with self.assertRaisesRegex(DEPLOY.DeploymentError, 'scratch_content_invalid'):
+                    DEPLOY.clear_scratch()
+                linked.unlink()
+                linked.symlink_to(target)
+                with self.assertRaisesRegex(DEPLOY.DeploymentError, 'scratch_content_invalid'):
+                    DEPLOY.clear_scratch()
+                linked.unlink()
+                linked.write_bytes(b'synthetic')
+                linked.chmod(0o444)
+                with patch.object(DEPLOY, 'scratch_mounts', return_value={str(linked)}):
+                    with self.assertRaisesRegex(DEPLOY.DeploymentError, 'scratch_mount_found'):
+                        DEPLOY.clear_scratch()
+                contaminant = root / 'foreign'
+                contaminant.write_bytes(b'foreign')
+                with self.assertRaisesRegex(DEPLOY.DeploymentError, 'scratch_content_invalid'):
+                    DEPLOY.clear_scratch()
+                self.assertEqual(target.read_bytes(), b'outside')
+                self.assertTrue(contaminant.exists())
+            finally:
+                (root / 'foreign').unlink(missing_ok=True)
+                (root / 'app.sqlite').unlink(missing_ok=True)
+                root.rmdir()
+
+    @unittest.skipUnless(os.name == 'posix' and os.geteuid() == 0, 'root POSIX tmpfs contract')
+    def test_active_swap_blocks_new_scratch(self):
+        root = pathlib.Path('/run') / f'dolbomjigi-sqlite-canary-test-{os.getpid()}'
+        real_read = pathlib.Path.read_text
+        def read(path, *args, **kwargs):
+            if str(path) == '/proc/swaps':
+                return 'Filename Type Size Used Priority\n/dev/swap partition 1000 0 -2\n'
+            return real_read(path, *args, **kwargs)
+        with patch.object(DEPLOY, 'SQLITE_SCRATCH', root), patch.object(pathlib.Path, 'read_text', read):
+            with self.assertRaisesRegex(DEPLOY.DeploymentError, 'scratch_swap_unsafe'):
+                with DEPLOY.sqlite_scratch():
+                    pass
+        self.assertFalse(root.exists())
+
+    def test_docker_inspect_distinguishes_absence_from_daemon_failure(self):
+        name = DEPLOY.CANARY
+        missing = subprocess.CompletedProcess([], 1, b'', f'Error: No such object: {name}\n'.encode())
+        unavailable = subprocess.CompletedProcess([], 1, b'', b'Cannot connect to the Docker daemon')
+        with patch.object(DEPLOY.subprocess, 'run', return_value=missing):
+            self.assertIsNone(DEPLOY.inspect_optional(name))
+        with patch.object(DEPLOY.subprocess, 'run', return_value=unavailable):
+            with self.assertRaisesRegex(DEPLOY.DeploymentError, 'docker_inspect_unverified'):
+                DEPLOY.inspect_optional(name)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX scratch context contract')
+    def test_scratch_preserves_operation_and_cleanup_reason_codes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory) / 'owned'
+            real_read = pathlib.Path.read_text
+            def read(path, *args, **kwargs):
+                if str(path) == '/proc/swaps':
+                    return 'Filename Type Size Used Priority\n'
+                return real_read(path, *args, **kwargs)
+            with patch.object(DEPLOY, 'SQLITE_SCRATCH', root), \
+                 patch.object(DEPLOY, 'validate_scratch', side_effect=[False, True]), \
+                 patch.object(DEPLOY, 'recover_sqlite_scratch',
+                              side_effect=DEPLOY.DeploymentError('docker_inspect_unverified')), \
+                 patch.object(pathlib.Path, 'read_text', read), \
+                 patch.object(DEPLOY.shutil, 'disk_usage', return_value=type('Usage', (), {'free': 1024**3})()):
+                with self.assertRaisesRegex(DEPLOY.DeploymentError,
+                                            'operation_build_failed__cleanup_docker_inspect_unverified'):
+                    with DEPLOY.sqlite_scratch():
+                        raise DEPLOY.DeploymentError('build_failed')
+
+    @unittest.skipUnless(os.name == 'posix' and os.geteuid() == 0, 'root POSIX tmpfs recovery contract')
+    def test_recovery_requires_exact_canary_mount_before_deletion(self):
+        root = pathlib.Path('/run') / f'dolbomjigi-sqlite-canary-test-{os.getpid()}'
+        with patch.object(DEPLOY, 'SQLITE_SCRATCH', root):
+            root.mkdir(mode=0o700)
+            snapshot = root / 'app.sqlite'
+            snapshot.write_bytes(b'synthetic')
+            snapshot.chmod(0o444)
+            item = {'Image': 'sha256:synthetic', 'Config': {'Labels': {'ovh.autodeploy': 'dolbomjigi'}},
+                    'HostConfig': {'NetworkMode': 'none'}, 'Mounts': [
+                        {'Type': 'bind', 'Source': str(snapshot), 'Destination': '/data/app.sqlite', 'RW': False}]}
+            try:
+                item['Mounts'][0]['Source'] = '/run/foreign/app.sqlite'
+                with patch.object(DEPLOY, 'inspect_optional', return_value=item), \
+                     patch.object(DEPLOY, 'remove_canary') as stop:
+                    with self.assertRaisesRegex(DEPLOY.DeploymentError, 'scratch_canary_identity_invalid'):
+                        DEPLOY.recover_sqlite_scratch()
+                    stop.assert_not_called()
+                self.assertTrue(snapshot.exists())
+                item['Mounts'][0]['Source'] = str(snapshot)
+                with patch.object(DEPLOY, 'inspect_optional', side_effect=[item, None, None]), \
+                     patch.object(DEPLOY, 'remove_canary') as stop:
+                    DEPLOY.recover_sqlite_scratch()
+                    stop.assert_called_once_with('sha256:synthetic')
+                self.assertFalse(root.exists())
+            finally:
+                snapshot.unlink(missing_ok=True)
+                if root.exists():
+                    root.rmdir()
+
     @unittest.skipUnless(os.name == 'posix', 'POSIX SQLite snapshot contract')
     def test_snapshot_includes_committed_wal_and_is_read_only(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -57,7 +215,7 @@ class SQLiteCanaryTests(unittest.TestCase):
                     ({'NetworkMode': 'none'}, mounts + [dict(mounts[0])])]
         for host_config, actual_mounts in variants:
             with self.subTest(host_config=host_config, mounts=actual_mounts), \
-                 patch.object(DEPLOY.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)), \
+                 patch.object(DEPLOY, 'inspect_optional', return_value=None), \
                  patch.object(DEPLOY, 'command', return_value=b''), \
                  patch.object(DEPLOY, 'inspect', return_value={'HostConfig': host_config, 'Mounts': actual_mounts}), \
                  patch.object(DEPLOY, 'wait_healthy') as healthy:
@@ -124,7 +282,7 @@ class SQLiteCanaryTests(unittest.TestCase):
     def test_sqlite_canary_uses_no_network_or_host_port(self):
         snapshot = pathlib.Path('/synthetic/app.sqlite')
         checks = [{'path': '/', 'status': 200}]
-        with (patch.object(DEPLOY.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)),
+        with (patch.object(DEPLOY, 'inspect_optional', return_value=None),
               patch.object(DEPLOY, 'command', return_value=b'') as command,
               patch.object(DEPLOY, 'inspect', return_value={'HostConfig': {'NetworkMode': 'none'},
                   'Mounts': [{'Type': 'bind', 'Source': str(snapshot), 'Destination': '/data/app.sqlite', 'RW': False}]}),
@@ -161,6 +319,7 @@ class SQLiteCanaryTests(unittest.TestCase):
 
     def test_canary_stages_without_live_build_credentials(self):
         with (patch.object(DEPLOY, 'locks', return_value=contextlib.nullcontext()),
+              patch.object(DEPLOY, 'sqlite_scratch', side_effect=fixture_scratch),
               patch.object(DEPLOY, 'resources'),
               patch.object(DEPLOY, 'command', return_value=b'{}'),
               patch.object(DEPLOY, 'stage', side_effect=DEPLOY.DeploymentError('stop_after_stage')) as stage):
@@ -176,6 +335,7 @@ class SQLiteCanaryTests(unittest.TestCase):
             raise DEPLOY.DeploymentError('child_failed')
 
         with (patch.object(DEPLOY, 'locks', return_value=contextlib.nullcontext()),
+              patch.object(DEPLOY, 'sqlite_scratch', side_effect=fixture_scratch),
               patch.object(DEPLOY, 'resources'),
               patch.object(DEPLOY, 'command', side_effect=fail_capacity),
               patch.object(DEPLOY, 'stage') as stage,
@@ -197,6 +357,7 @@ class SQLiteCanaryTests(unittest.TestCase):
             return b'{}'
 
         with (patch.object(DEPLOY, 'locks', return_value=contextlib.nullcontext()),
+              patch.object(DEPLOY, 'sqlite_scratch', side_effect=fixture_scratch),
               patch.object(DEPLOY, 'resources'),
               patch.object(DEPLOY, 'command', side_effect=fail_second_gate),
               patch.object(DEPLOY, 'stage', return_value=pathlib.Path('/release')) as stage,
@@ -221,6 +382,7 @@ class SQLiteCanaryTests(unittest.TestCase):
             return b''
 
         with (patch.object(DEPLOY, 'locks', return_value=contextlib.nullcontext()),
+              patch.object(DEPLOY, 'sqlite_scratch', side_effect=fixture_scratch),
               patch.object(DEPLOY, 'resources') as resources,
               patch.object(DEPLOY, 'command', side_effect=snapshot_command),
               patch.object(DEPLOY, 'stage', return_value=pathlib.Path('/release')),
@@ -604,6 +766,7 @@ class ExecutionGateTests(unittest.TestCase):
                   patch.object(DEPLOY, 'locks', return_value=contextlib.nullcontext()),
                   patch.object(DEPLOY, 'fetch_main', return_value=REVISION),
                   patch.object(DEPLOY, 'inspect', return_value=live),
+                  patch.object(DEPLOY, 'recover_sqlite_scratch'),
                   patch.object(DEPLOY, 'clean_interrupted_canary'),
                   patch.object(DEPLOY, 'clean_interrupted_builder'),
                   patch.object(DEPLOY, 'ci_receipt', return_value={'revision': REVISION}),
@@ -626,6 +789,7 @@ class ExecutionGateTests(unittest.TestCase):
                   patch.object(DEPLOY, 'locks', return_value=contextlib.nullcontext()),
                   patch.object(DEPLOY, 'fetch_main', return_value=REVISION),
                   patch.object(DEPLOY, 'inspect', return_value=live),
+                  patch.object(DEPLOY, 'recover_sqlite_scratch'),
                   patch.object(DEPLOY, 'clean_interrupted_canary'),
                   patch.object(DEPLOY, 'clean_interrupted_builder'),
                   patch.object(DEPLOY, 'ci_receipt', return_value={'revision': REVISION}) as ci,
@@ -652,6 +816,7 @@ class ExecutionGateTests(unittest.TestCase):
                 stack.enter_context(patch.object(DEPLOY, 'locks', side_effect=lambda names: contextlib.nullcontext()))
                 stack.enter_context(patch.object(DEPLOY, 'fetch_main', return_value=REVISION))
                 stack.enter_context(patch.object(DEPLOY, 'inspect', return_value=live))
+                stack.enter_context(patch.object(DEPLOY, 'recover_sqlite_scratch'))
                 stack.enter_context(patch.object(DEPLOY, 'clean_interrupted_canary'))
                 stack.enter_context(patch.object(DEPLOY, 'clean_interrupted_builder'))
                 ci = stack.enter_context(patch.object(DEPLOY, 'ci_receipt', return_value={'revision': REVISION}))
