@@ -135,6 +135,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   const liveTelemetry = process.env.NEXT_PUBLIC_LOCAL_PREVIEW !== '1';
+  const vercelTelemetry = liveTelemetry && process.env.VERCEL === '1';
   return (
     <html
       lang="ko"
@@ -175,7 +176,8 @@ export default function RootLayout({
         <Footer />
 
         {/* Vercel Analytics & Speed Insights */}
-        {liveTelemetry && <><Analytics /><SpeedInsights /><ActionEvents /></>}
+        {vercelTelemetry && <><Analytics /><SpeedInsights /></>}
+        {liveTelemetry && <ActionEvents />}
 
         {liveTelemetry && <SiteScripts adsensePublisherId={ADSENSE_PUBLISHER_ID} gaId={GA_ID} />}
       </body>

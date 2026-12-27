@@ -116,7 +116,7 @@ export default async function HomePage() {
   }
 
   return (
-    <div className="flex flex-col min-h-screen bg-gray-50">
+    <main className="flex flex-col min-h-screen bg-gray-50">
       {/* ── Hero ── */}
       <section className="bg-white border-b border-gray-200">
         <div className="mx-auto max-w-4xl px-4 py-16 flex flex-col items-center text-center gap-4">
@@ -376,6 +376,6 @@ export default async function HomePage() {
           <Link href="/research" className="hover:text-gray-800">연구 자료</Link>
         </footer>
       </div>
-    </div>
+    </main>
   )
 }

@@ -63,7 +63,7 @@ export default async function SupportListPage() {
     .where(eq(regions.level, 'sido'))
 
   return (
-    <div className="flex flex-col min-h-screen bg-gray-50">
+    <main className="flex flex-col min-h-screen bg-gray-50">
       {/* ── 헤더 ── */}
       <section className="bg-white border-b border-gray-200">
         <div className="mx-auto max-w-4xl px-4 py-10">
@@ -198,6 +198,6 @@ export default async function SupportListPage() {
           <Link href="/info" className="hover:text-gray-800">정보</Link>
         </footer>
       </div>
-    </div>
+    </main>
   )
 }
